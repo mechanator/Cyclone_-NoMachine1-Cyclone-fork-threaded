@@ -255,6 +255,7 @@ static uint64_t inline my_rdtsc() {
 #define _addcarry_u64(a,b,c,d) __builtin_ia32_addcarryx_u64(a,b,c,(long long unsigned int*)d);
 #define _byteswap_uint64 __builtin_bswap64
 #define LZC(x) __builtin_clzll(x)
+static uint64_t inline my_rdtsc() { return __rdtsc(); }
 #define TZC(x) __builtin_ctzll(x)
 
 #else

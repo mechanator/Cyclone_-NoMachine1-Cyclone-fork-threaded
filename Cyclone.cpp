@@ -1,919 +1,581 @@
 #include <iostream>
-#include <iomanip>
-#include <vector>
-#include <string>
-#include <sstream>
 #include <fstream>
+#include <sstream>
+#include <vector>
+#include <array>
+#include <string>
+#include <cstring>
+#include <cstdint>
+#include <cstdlib>
+#include <ctime>
 #include <cmath>
 #include <chrono>
-#include <cstring>
-#include <algorithm>
-#include <omp.h>
-#include <random>
-#include <immintrin.h>
-#include <array>
+#include <thread>
 #include <mutex>
+#include <atomic>
+#include <random>
+#include <algorithm>
+#include <iomanip>
+#include <immintrin.h>
+#include <omp.h>
 
-// Adding program modules
-#include "sha256_avx2.h"
-#include "ripemd160_avx2.h"
-#include "SECP256K1.h"
-#include "Point.h"
-#include "Int.h"
-#include "IntGroup.h"
-
-#define BISIZE 256
-#if BISIZE == 256
-#define NB64BLOCK 5
-#define NB32BLOCK 10
-#else
-#error Unsupported size
+#ifdef _MSC_VER
+#include <intrin.h>
 #endif
 
-// Constants
-static constexpr int POINTS_BATCH_SIZE = 256;
-static constexpr int HASH_BATCH_SIZE = 8;
-int g_prefixLength = 6; // Default prefix length
+#include "SECP256K1.h"
+#include "Int.h"
+#include "IntGroup.h"
+#include "Point.h"
+#include "Random.h"
+#include "Timer.h"
+#include "sha256_avx2.h"
+#include "ripemd160_avx2.h"
 
-// Status output and progress saving frequency
-static constexpr double statusIntervalSec = 5.0;
-static constexpr double saveProgressIntervalSec = 300.0;
+constexpr int POINTS_BATCH_SIZE = 256;
+constexpr int HASH_BATCH_SIZE = 8;
 
-static int g_progressSaveCount = 0;
-static std::vector<std::string> g_threadPrivateKeys;
+static std::atomic<bool> g_found(false);
+static std::atomic<uint64_t> g_totalCompared(0);
+static std::mutex g_outputMutex;
 
-// Mutex for thread-safe printing
-std::mutex coutMutex;
-
-//------------------------------------------------------------------------------
-void saveProgressToFile(const std::string &progressStr) {
-    std::ofstream ofs("progress.txt", std::ios::app);
-    if (ofs) {
-        ofs << progressStr << "\n";
-    } else {
-        std::cerr << "Cannot open progress.txt for writing\n";
-    }
-}
-
-//------------------------------------------------------------------------------
-// Converts a HEX string into a large number (a vector of 64-bit words, little-endian).
-std::vector<uint64_t> hexToBigNum(const std::string &hex) {
-    std::vector<uint64_t> bigNum;
-    const size_t len = hex.size();
-    bigNum.reserve((len + 15) / 16);
-    for (size_t i = 0; i < len; i += 16) {
-        size_t start = (len >= 16 + i) ? len - 16 - i : 0;
-        size_t partLen = (len >= 16 + i) ? 16 : (len - i);
-        uint64_t value = std::stoull(hex.substr(start, partLen), nullptr, 16);
-        bigNum.push_back(value);
-    }
-    return bigNum;
-}
-
-// Reverse conversion to a HEX string (with correct leading zeros within blocks).
-std::string bigNumToHex(const std::vector<uint64_t> &num) {
-    std::ostringstream oss;
-    for (auto it = num.rbegin(); it != num.rend(); ++it) {
-        if (it != num.rbegin())
-            oss << std::setw(16) << std::setfill('0');
-        oss << std::hex << *it;
-    }
-    return oss.str();
-}
-
-std::vector<uint64_t> singleElementVector(uint64_t val) {
-    return {val};
-}
-
-std::vector<uint64_t> bigNumAdd(const std::vector<uint64_t> &a, const std::vector<uint64_t> &b) {
-    std::vector<uint64_t> sum;
-    sum.reserve(std::max(a.size(), b.size()) + 1);
-    uint64_t carry = 0;
-    for (size_t i = 0, sz = std::max(a.size(), b.size()); i < sz; ++i) {
-        uint64_t x = (i < a.size()) ? a[i] : 0ULL;
-        uint64_t y = (i < b.size()) ? b[i] : 0ULL;
-        __uint128_t s = (__uint128_t)x + (__uint128_t)y + carry;
-        carry = (uint64_t)(s >> 64);
-        sum.push_back((uint64_t)s);
-    }
-    if (carry) sum.push_back(carry);
-    return sum;
-}
-
-std::vector<uint64_t> bigNumSubtract(const std::vector<uint64_t> &a, const std::vector<uint64_t> &b) {
-    std::vector<uint64_t> diff = a;
-    uint64_t borrow = 0;
-    for (size_t i = 0; i < b.size(); ++i) {
-        uint64_t subtrahend = b[i];
-        if (diff[i] < subtrahend + borrow) {
-            diff[i] = diff[i] + (~0ULL) - subtrahend - borrow + 1ULL; // eqv diff[i] = diff[i] - subtrahend - borrow
-            borrow = 1ULL;
-        } else {
-            diff[i] -= (subtrahend + borrow);
-            borrow = 0ULL;
-        }
-    }
-
-    for (size_t i = b.size(); i < diff.size() && borrow; ++i) {
-        if (diff[i] == 0ULL) {
-            diff[i] = ~0ULL;
-        } else {
-            diff[i] -= 1ULL;
-            borrow = 0ULL;
-        }
-    }
-    // delete leading zeros
-    while (!diff.empty() && diff.back() == 0ULL)
-        diff.pop_back();
-    return diff;
-}
-
-std::pair<std::vector<uint64_t>, uint64_t> bigNumDivide(const std::vector<uint64_t> &a, uint64_t divisor) {
-    std::vector<uint64_t> quotient(a.size(), 0ULL);
-    uint64_t remainder = 0ULL;
-    for (int i = (int)a.size() - 1; i >= 0; --i) {
-        __uint128_t temp = ((__uint128_t)remainder << 64) | a[i];
-        uint64_t q = (uint64_t)(temp / divisor);
-        uint64_t r = (uint64_t)(temp % divisor);
-        quotient[i] = q;
-        remainder = r;
-    }
-    while (!quotient.empty() && quotient.back() == 0ULL)
-        quotient.pop_back();
-    return {quotient, remainder};
-}
-
-long double hexStrToLongDouble(const std::string &hex) {
-    long double result = 0.0L;
-    for (char c : hex) {
-        result *= 16.0L;
-        if (c >= '0' && c <= '9')
-            result += (c - '0');
-        else if (c >= 'a' && c <= 'f')
-            result += (c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F')
-            result += (c - 'A' + 10);
-    }
-    return result;
-}
-
-//------------------------------------------------------------------------------
-static inline std::string padHexTo64(const std::string &hex) {
-    return (hex.size() >= 64) ? hex : std::string(64 - hex.size(), '0') + hex;
-}
-
-static inline Int hexToInt(const std::string &hex) {
-    Int number;
-    char buf[65] = {0};
-    std::strncpy(buf, hex.c_str(), 64);
-    number.SetBase16(buf);
-    return number;
-}
-
-static inline std::string intToHex(const Int &value) {
-    Int temp;
-    temp.Set((Int *)&value);
-    return temp.GetBase16();
-}
-
-static inline bool intGreater(const Int &a, const Int &b) {
-    std::string ha = ((Int &)a).GetBase16();
-    std::string hb = ((Int &)b).GetBase16();
-    if (ha.size() != hb.size()) return (ha.size() > hb.size());
-    return (ha > hb);
-}
-
-static inline bool isEven(const Int &number) {
-    return ((Int &)number).IsEven();
-}
-
-static inline std::string intXToHex64(const Int &x) {
-    Int temp;
-    temp.Set((Int *)&x);
-    std::string hex = temp.GetBase16();
-    if (hex.size() < 64)
-        hex.insert(0, 64 - hex.size(), '0');
-    return hex;
-}
-
-static inline std::string pointToCompressedHex(const Point &point) {
-    return (isEven(point.y) ? "02" : "03") + intXToHex64(point.x);
-}
-
-static inline void pointToCompressedBin(const Point &point, uint8_t outCompressed[33]) {
-    outCompressed[0] = isEven(point.y) ? 0x02 : 0x03;
-    Int temp;
-    temp.Set((Int *)&point.x);
-    for (int i = 0; i < 32; i++) {
-        outCompressed[1 + i] = (uint8_t)temp.GetByte(31 - i);
-    }
-}
-
-//------------------------------------------------------------------------------
-inline void prepareShaBlock(const uint8_t *dataSrc, size_t dataLen, uint8_t *outBlock) {
-    std::fill_n(outBlock, 64, 0);
-    std::memcpy(outBlock, dataSrc, dataLen);
-    outBlock[dataLen] = 0x80;
-    const uint32_t bitLen = (uint32_t)(dataLen * 8);
-    outBlock[60] = (uint8_t)((bitLen >> 24) & 0xFF);
-    outBlock[61] = (uint8_t)((bitLen >> 16) & 0xFF);
-    outBlock[62] = (uint8_t)((bitLen >> 8) & 0xFF);
-    outBlock[63] = (uint8_t)(bitLen & 0xFF);
-}
-
-inline void prepareRipemdBlock(const uint8_t *dataSrc, uint8_t *outBlock) {
-    std::fill_n(outBlock, 64, 0);
-    std::memcpy(outBlock, dataSrc, 32);
-    outBlock[32] = 0x80;
-    const uint32_t bitLen = 256;
-    outBlock[60] = (uint8_t)((bitLen >> 24) & 0xFF);
-    outBlock[61] = (uint8_t)((bitLen >> 16) & 0xFF);
-    outBlock[62] = (uint8_t)((bitLen >> 8) & 0xFF);
-    outBlock[63] = (uint8_t)(bitLen & 0xFF);
-}
-
-// Computing hash160 using avx2 (8 hashes per try)
-static void computeHash160BatchBinSingle(int numKeys, uint8_t pubKeys[][33], uint8_t hashResults[][20]) {
-    alignas(32) std::array<std::array<uint8_t, 64>, HASH_BATCH_SIZE> shaInputs;
-    alignas(32) std::array<std::array<uint8_t, 32>, HASH_BATCH_SIZE> shaOutputs;
-    alignas(32) std::array<std::array<uint8_t, 64>, HASH_BATCH_SIZE> ripemdInputs;
-    alignas(32) std::array<std::array<uint8_t, 20>, HASH_BATCH_SIZE> ripemdOutputs;
-
-    const size_t totalBatches = (numKeys + (HASH_BATCH_SIZE - 1)) / HASH_BATCH_SIZE;
-    for (size_t batch = 0; batch < totalBatches; batch++) {
-        const size_t batchCount = std::min<size_t>(HASH_BATCH_SIZE, numKeys - batch * HASH_BATCH_SIZE);
-        for (size_t i = 0; i < batchCount; i++) {
-            const size_t idx = batch * HASH_BATCH_SIZE + i;
-            prepareShaBlock(pubKeys[idx], 33, shaInputs[i].data());
-        }
-        for (size_t i = batchCount; i < HASH_BATCH_SIZE; i++) {
-            std::memcpy(shaInputs[i].data(), shaInputs[0].data(), 64);
-        }
-        const uint8_t *inPtr[HASH_BATCH_SIZE];
-        uint8_t *outPtr[HASH_BATCH_SIZE];
-        for (int i = 0; i < HASH_BATCH_SIZE; i++) {
-            inPtr[i] = shaInputs[i].data();
-            outPtr[i] = shaOutputs[i].data();
-        }
-        // SHA256 (avx2)
-        sha256avx2_8B(inPtr[0], inPtr[1], inPtr[2], inPtr[3],
-                      inPtr[4], inPtr[5], inPtr[6], inPtr[7],
-                      outPtr[0], outPtr[1], outPtr[2], outPtr[3],
-                      outPtr[4], outPtr[5], outPtr[6], outPtr[7]);
-
-        // Preparing Ripemd160
-        for (size_t i = 0; i < batchCount; i++) {
-            prepareRipemdBlock(shaOutputs[i].data(), ripemdInputs[i].data());
-        }
-        for (size_t i = batchCount; i < HASH_BATCH_SIZE; i++) {
-            std::memcpy(ripemdInputs[i].data(), ripemdInputs[0].data(), 64);
-        }
-        for (int i = 0; i < HASH_BATCH_SIZE; i++) {
-            inPtr[i] = ripemdInputs[i].data();
-            outPtr[i] = ripemdOutputs[i].data();
-        }
-        // Ripemd160 (avx2)
-        ripemd160avx2::ripemd160avx2_32(
-            (unsigned char *)inPtr[0],
-            (unsigned char *)inPtr[1],
-            (unsigned char *)inPtr[2],
-            (unsigned char *)inPtr[3],
-            (unsigned char *)inPtr[4],
-            (unsigned char *)inPtr[5],
-            (unsigned char *)inPtr[6],
-            (unsigned char *)inPtr[7],
-            outPtr[0], outPtr[1], outPtr[2], outPtr[3],
-            outPtr[4], outPtr[5], outPtr[6], outPtr[7]
-        );
-        for (size_t i = 0; i < batchCount; i++) {
-            const size_t idx = batch * HASH_BATCH_SIZE + i;
-            std::memcpy(hashResults[idx], ripemdOutputs[i].data(), 20);
-        }
-    }
-}
-
-//------------------------------------------------------------------------------
-static void printUsage(const char *programName) {
-    std::cerr << "Usage: " << programName << " -t <number_of_threads> -h <hash160_hex> [-p <puzzle> | -r <startHex:endHex>] -b <prefix_length> [-R | -S] \n";
-    std::cerr << "  -R : Use random mode (default is sequential)\n";
-    std::cerr << "  -S : Use sequential mode\n";
-}
-
-static std::string formatElapsedTime(double seconds) {
-    int hrs = (int)seconds / 3600;
-    int mins = ((int)seconds % 3600) / 60;
-    int secs = (int)seconds % 60;
-    std::ostringstream oss;
-    oss << std::setw(2) << std::setfill('0') << hrs << ":"
-        << std::setw(2) << std::setfill('0') << mins << ":"
-        << std::setw(2) << std::setfill('0') << secs;
-    return oss.str();
-}
-
-//------------------------------------------------------------------------------
-// Function to generate partial match information
-std::string generatePartialMatchInfo(const std::string& privateKeyHex, const std::string& publicKeyHex,
-                                    const uint8_t* foundHash160, const uint8_t* targetHash160, int prefixLength) {
-    std::ostringstream oss;
-    oss << "================== PARTIAL MATCH FOUND! ============\n";
-    oss << "Prefix length : " << prefixLength << " bytes\n";
-    oss << "Private Key   : " << privateKeyHex << "\n";
-    oss << "Public Key    : " << publicKeyHex << "\n";
-    oss << "Found Hash160 : ";
-    for (int b = 0; b < 20; b++) {
-        oss << std::hex << std::setw(2) << std::setfill('0') << (int)foundHash160[b];
-    }
-    oss << "\n";
-    oss << "Target Hash160: ";
-    for (int b = 0; b < 20; b++) {
-        oss << std::hex << std::setw(2) << std::setfill('0') << (int)targetHash160[b];
-    }
-    oss << "\n";
-    oss << "Matched bytes : ";
-    for (int b = 0; b < prefixLength; b++) {
-        oss << std::hex << std::setw(2) << std::setfill('0') << (int)targetHash160[b];
-    }
-    oss << std::endl;
-    return oss.str();
-}
-
-// Function to print status block and partial match information
-static void printStatsBlock(int maxt, int numCPUs, const std::string &targetHash160Hex,
-                            const std::string &rangeStr, double mkeysPerSec,
-                            unsigned long long totalChecked, double elapsedTime,
-                            int puzzle, bool randomMode, const std::string& partialMatchInfo = "") {
-    std::lock_guard<std::mutex> lock(coutMutex);
-
-    // Move cursor to the top-left corner
-    std::cout << "\033[2J\033[1;1H\r";
-
-    // Print the status block (lines 1-8)
-    std::cout << "================= WORK IN PROGRESS =================\n";
-    std::cout << "Puzzle        : " << puzzle << "\n"; // Print puzzle value
-    std::cout << "Mode          : " << (randomMode ? "Random" : "Sequential") << "\n"; // Add Mode
-    std::cout << "Range         : " << rangeStr << "\n";
-    std::cout << "Target Hash160: " << targetHash160Hex << "\n";
-    std::cout << "CPU Threads   : " << numCPUs << "\n";
-	std::cout << "Alloc Threads : " << maxt << "\n";
-    std::cout << "Mkeys/s       : " << std::fixed << std::setprecision(2) << mkeysPerSec << "\n";
-    std::cout << "Total Checked : " << totalChecked << "\n";
-    std::cout << "Elapsed Time  : " << formatElapsedTime(elapsedTime) << "\n";
-
-    // Print the partial match information (lines 11-16)
-    if (!partialMatchInfo.empty()) {
-        // Move cursor to line 11
-        std::cout << "\033[10;1H";
-        // Clear the line
-        std::cout << "\033[K";
-        std::cout << partialMatchInfo;
-
-        // Save partial match to MATCH.txt
-        std::ofstream matchFile("MATCH.txt", std::ios::app);
-        if (matchFile) {
-            matchFile << partialMatchInfo << "\n";
-        } else {
-            std::cerr << "Cannot open MATCH.txt for writing\n";
-        }
-    }
-
-    std::cout.flush();
-}
-
-//------------------------------------------------------------------------------
 struct ThreadRange {
-    std::string startHex;
-    std::string endHex;
+    Int start;
+    Int end;
 };
 
-static std::vector<ThreadRange> g_threadRanges;
-
-class Timer {
-public:
-    static std::string getSeed(int length) {
-        auto now = std::chrono::high_resolution_clock::now();
-        auto epoch = now.time_since_epoch();
-        auto value = std::chrono::duration_cast<std::chrono::nanoseconds>(epoch).count();
-        std::ostringstream oss;
-        oss << std::hex << value;
-        return oss.str().substr(0, length);
+static Int bigNumAdd(const Int& a, const Int& b) {
+    Int res;
+    res.SetInt32(0);
+#ifdef _MSC_VER
+    unsigned char carry = 0;
+    for (int i = 0; i < 4; ++i) {
+        carry = _addcarry_u64(carry, a.bits64[i], b.bits64[i], &res.bits64[i]);
     }
-};
-
-class Xoshiro256plus {
-public:
-    Xoshiro256plus(uint64_t seed = 0) {
-        state[0] = seed;
-        for (int i = 1; i < 4; ++i) {
-            state[i] = 1812433253ULL * (state[i - 1] ^ (state[i - 1] >> 30)) + i;
-        }
+    res.bits64[4] = carry;
+#else
+    __uint128_t carry = 0;
+    for (int i = 0; i < 4; ++i) {
+        __uint128_t s = (__uint128_t)a.bits64[i] + (__uint128_t)b.bits64[i] + carry;
+        res.bits64[i] = (uint64_t)s;
+        carry = s >> 64;
     }
-
-    uint64_t next() {
-        const uint64_t result = state[0] + state[3];
-        const uint64_t t = state[1] << 17;
-
-        state[2] ^= state[0];
-        state[3] ^= state[1];
-        state[1] ^= state[2];
-        state[0] ^= state[3];
-
-        state[2] ^= t;
-        state[3] = rotl(state[3], 45);
-
-        return result;
-    }
-
-private:
-    static inline uint64_t rotl(const uint64_t x, int k) {
-        return (x << k) | (x >> (64 - k));
-    }
-
-    std::array<uint64_t, 4> state;
-};
-
-Int generateRandomPrivateKey(Int minKey, Int range, Xoshiro256plus &rng) {
-    Int randomPrivateKey((uint64_t)0);
-
-    // Generate random values in chunks of 64 bits using Xoshiro256plus
-    for (int i = 0; i < NB64BLOCK; ++i) {
-        uint64_t randVal = rng.next();
-        randomPrivateKey.ShiftL(64); // Shift left by 64 bits
-        randomPrivateKey.Add(randVal);
-    }
-
-    // Apply modulo operation and add minKey
-    randomPrivateKey.Mod(&range);
-    randomPrivateKey.Add(&minKey);
-
-    return randomPrivateKey;
+    res.bits64[4] = (uint64_t)carry;
+#endif
+    return res;
 }
 
-Int minKey, maxKey;
-	int maxt = 1; //Declare the max threads allowed. Minimum is one. Range checked for 0 and true max detected at parameters passed -dev_nullish
-int main(int argc, char *argv[]) {
-    bool hash160Provided = false, rangeProvided = false, puzzleProvided = false;
-    bool randomMode = false; // Default to sequential mode
-    std::string targetHash160Hex;
-    std::vector<uint8_t> targetHash160;
-    int puzzle = 0; // Declare puzzle variable
-	int maxt = 1; //Declare the max threads allowed. Minimum is one. Range checked at parameters passed. Should never be 0. -dev_nullish
-    std::string rangeStartHex, rangeEndHex;
-    // Parse command-line arguments
-	int numCPUs = omp_get_num_procs(); // Removed const since the number of threads/cpus can vary from max collected here by omp_get_num_procs() - dev_nullish
-	for (int i = 1; i < argc; i++) {
-	if (!std::strcmp(argv[i], "-t") && i + 1 < argc) {
-            maxt = std::stoi(argv[++i]);
-// Range check for the number of threads versus maximum, non zero and up to equal of total threads possible discovered by numCPUs - dev_nullish
-            if (((maxt > numCPUs) | (maxt<1))) {
-                std::cerr << "Invalid thread size or be larger than 0. Also check your WSL2 settings for number of threads if using that defined as lower.\n";
-                return 1;
-			}
-		} else if (!std::strcmp(argv[i], "-h") && i + 1 < argc) { // Use -h for hash160_hex
-            targetHash160Hex = argv[++i];
-            hash160Provided = true;
-            // Convert the hex string to a byte array
-            targetHash160.resize(20);
-            for (size_t j = 0; j < 20; j++) {
-                targetHash160[j] = std::stoul(targetHash160Hex.substr(j * 2, 2), nullptr, 16);
+static Int bigNumSub(const Int& a, const Int& b) {
+    Int res;
+    res.SetInt32(0);
+#ifdef _MSC_VER
+    unsigned char borrow = 0;
+    for (int i = 0; i < 4; ++i) {
+        borrow = _subborrow_u64(borrow, a.bits64[i], b.bits64[i], &res.bits64[i]);
+    }
+    res.bits64[4] = 0;
+#else
+    uint64_t borrow = 0;
+    for (int i = 0; i < 4; ++i) {
+        uint64_t diff = a.bits64[i] - b.bits64[i] - borrow;
+        borrow = (a.bits64[i] < b.bits64[i] + borrow || (borrow && b.bits64[i] == UINT64_MAX)) ? 1 : 0;
+        res.bits64[i] = diff;
+    }
+    res.bits64[4] = 0;
+#endif
+    return res;
+}
+
+static Int bigNumAddU64(const Int& a, uint64_t val) {
+    Int b;
+    b.SetInt32(0);
+    b.bits64[0] = val;
+    return bigNumAdd(a, b);
+}
+
+static Int bigNumSubU64(const Int& a, uint64_t val) {
+    Int b;
+    b.SetInt32(0);
+    b.bits64[0] = val;
+    return bigNumSub(a, b);
+}
+
+static void bigNumDivide(const Int& numerator, uint64_t divisor, Int& quotient, uint64_t& remainder) {
+    quotient.SetInt32(0);
+    remainder = 0;
+    if (divisor == 0) return;
+
+#ifdef _MSC_VER
+    for (int i = 3; i >= 0; --i) {
+        quotient.bits64[i] = _udiv128(remainder, numerator.bits64[i], divisor, &remainder);
+    }
+#else
+    for (int i = 3; i >= 0; --i) {
+        __uint128_t temp = ((__uint128_t)remainder << 64) | numerator.bits64[i];
+        quotient.bits64[i] = (uint64_t)(temp / divisor);
+        remainder = (uint64_t)(temp % divisor);
+    }
+#endif
+}
+
+static void bigNumMod(const Int& numerator, const Int& modulus, Int& remainder) {
+    Int numCopy(const_cast<Int*>(&numerator));
+    Int modCopy(const_cast<Int*>(&modulus));
+    if (modCopy.IsZero()) {
+        remainder.SetInt32(0);
+        return;
+    }
+    numCopy.Mod(&modCopy);
+    remainder.Set(&numCopy);
+}
+
+static std::string intToHexPadded(const Int& val) {
+    std::ostringstream oss;
+    oss << std::hex << std::setfill('0');
+    for (int i = 3; i >= 0; --i) {
+        oss << std::setw(16) << val.bits64[i];
+    }
+    return oss.str();
+}
+
+static bool parseHexToInt(const std::string& hexStr, Int& out) {
+    std::string clean = hexStr;
+    if (clean.rfind("0x", 0) == 0 || clean.rfind("0X", 0) == 0) {
+        clean = clean.substr(2);
+    }
+    if (clean.empty() || clean.size() > 64) return false;
+    for (char c : clean) {
+        if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
+    }
+    out.SetBase16(const_cast<char*>(clean.c_str()));
+    return true;
+}
+
+static bool parseHash160(const std::string& hexStr, std::array<uint8_t, 20>& out) {
+    std::string clean = hexStr;
+    if (clean.rfind("0x", 0) == 0 || clean.rfind("0X", 0) == 0) {
+        clean = clean.substr(2);
+    }
+    if (clean.size() != 40) return false;
+    for (size_t i = 0; i < 20; ++i) {
+        std::string byteStr = clean.substr(i * 2, 2);
+        char* endPtr = nullptr;
+        unsigned long val = std::strtoul(byteStr.c_str(), &endPtr, 16);
+        if (!endPtr || *endPtr != '\0') return false;
+        out[i] = static_cast<uint8_t>(val);
+    }
+    return true;
+}
+
+static Int generateRandomPrivateKey(const Int& minKey, const Int& maxKey, std::mt19937_64& rng) {
+    Int rangeSpan = bigNumSub(maxKey, minKey);
+    rangeSpan = bigNumAddU64(rangeSpan, 1);
+
+    Int randVal;
+    randVal.SetInt32(0);
+    for (int i = 0; i < 4; ++i) {
+        randVal.bits64[i] = rng();
+    }
+    randVal.bits64[4] = 0;
+
+    Int offset;
+    bigNumMod(randVal, rangeSpan, offset);
+    return bigNumAdd(minKey, offset);
+}
+
+static void computeCompressedPubKeyBytes(const Point& pt, uint8_t out[33]) {
+    out[0] = ((pt.y.bits64[0] & 1ULL) == 0) ? 0x02 : 0x03;
+    for (int i = 0; i < 4; ++i) {
+        uint64_t limb = pt.x.bits64[3 - i];
+        for (int b = 0; b < 8; ++b) {
+            out[1 + i * 8 + b] = static_cast<uint8_t>((limb >> (56 - b * 8)) & 0xFF);
+        }
+    }
+}
+
+static Point negateSecpPoint(const Point& pt) {
+    Point negPt;
+    negPt.x.Set(const_cast<Int*>(&pt.x));
+    negPt.y.Set(const_cast<Int*>(&pt.y));
+    negPt.z.Set(const_cast<Int*>(&pt.z));
+    negPt.y.ModNeg();
+    return negPt;
+}
+
+static void flushHashBatch(
+    uint8_t pubBatch[HASH_BATCH_SIZE][33],
+    Int keyBatch[HASH_BATCH_SIZE],
+    int count,
+    const std::array<uint8_t, 20>& targetHash160,
+    Int& foundPrivKey
+) {
+    if (count <= 0) return;
+
+    for (int i = count; i < HASH_BATCH_SIZE; ++i) {
+        std::memcpy(pubBatch[i], pubBatch[0], 33);
+        keyBatch[i].Set(&keyBatch[0]);
+    }
+
+    alignas(32) uint8_t shaOut[HASH_BATCH_SIZE][32];
+    alignas(32) uint8_t rmdOut[HASH_BATCH_SIZE][20];
+
+    sha256avx2_8B(
+        pubBatch[0], pubBatch[1], pubBatch[2], pubBatch[3],
+        pubBatch[4], pubBatch[5], pubBatch[6], pubBatch[7],
+        shaOut[0], shaOut[1], shaOut[2], shaOut[3],
+        shaOut[4], shaOut[5], shaOut[6], shaOut[7]
+    );
+
+    ripemd160avx2::ripemd160avx2_32(
+        shaOut[0], shaOut[1], shaOut[2], shaOut[3],
+        shaOut[4], shaOut[5], shaOut[6], shaOut[7],
+        rmdOut[0], rmdOut[1], rmdOut[2], rmdOut[3],
+        rmdOut[4], rmdOut[5], rmdOut[6], rmdOut[7]
+    );
+
+    for (int i = 0; i < count; ++i) {
+        if (std::memcmp(rmdOut[i], targetHash160.data(), 20) == 0) {
+            if (!g_found.exchange(true)) {
+                foundPrivKey.Set(&keyBatch[i]);
             }
-        } else if (!std::strcmp(argv[i], "-p") && i + 1 < argc) {
-            puzzle = std::stoi(argv[++i]);
-            if (puzzle <= 0) {
-                std::cerr << "Invalid puzzle value. Must be greater than 0.\n";
-                return 1;
+            return;
+        }
+    }
+}
+
+static void printUsage(const char* prog) {
+    std::cout << "Usage: " << prog << " -h <hash160> (-p <puzzle_bits> | -r <startHex:endHex>) [options]\n"
+              << "Options:\n"
+              << "  -h <hash160>           Target 20-byte compressed Hash160 in hex (40 chars)\n"
+              << "  -p <bits>              Bitcoin puzzle bit length (1..256)\n"
+              << "  -r <start:end>         Inclusive hex private key range\n"
+              << "  -t <threads>           Number of CPU threads (1 to max available, or 'max')\n"
+              << "  -S                     Sequential scan mode (default is random start per batch)\n"
+              << "  -o <file>              Output file for found key (default: KEYFOUND.txt)\n";
+}
+
+int main(int argc, char* argv[]) {
+    std::string targetHashStr;
+    std::string rangeStr;
+    std::string outputFile = "KEYFOUND.txt";
+    int puzzleBits = 0;
+    bool sequentialMode = false;
+    int maxHwThreads = (std::max)(1, omp_get_num_procs());
+    int requestedThreads = maxHwThreads;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "-h" && i + 1 < argc) {
+            targetHashStr = argv[++i];
+        } else if (arg == "-p" && i + 1 < argc) {
+            puzzleBits = std::atoi(argv[++i]);
+        } else if (arg == "-r" && i + 1 < argc) {
+            rangeStr = argv[++i];
+        } else if (arg == "-t" && i + 1 < argc) {
+            std::string tVal = argv[++i];
+            if (tVal == "max" || tVal == "MAX") {
+                requestedThreads = maxHwThreads;
+            } else {
+                requestedThreads = std::atoi(tVal.c_str());
+                if (requestedThreads < 1 || requestedThreads > maxHwThreads) {
+                    std::cerr << "Error: Thread count (-t) must be between 1 and " << maxHwThreads << ".\n";
+                    return 1;
+                }
             }
-            puzzleProvided = true;
-        } else if (!std::strcmp(argv[i], "-r") && i + 1 < argc) {
-            std::string range = argv[++i];
-            size_t colonPos = range.find(':');
-            if (colonPos == std::string::npos) {
-                std::cerr << "Invalid range format. Expected startHex:endHex.\n";
-                return 1;
-            }
-            rangeStartHex = range.substr(0, colonPos);
-            rangeEndHex = range.substr(colonPos + 1);
-            rangeProvided = true;
-        } else if (!std::strcmp(argv[i], "-b") && i + 1 < argc) {
-            g_prefixLength = std::stoi(argv[++i]);
-            if (g_prefixLength <= 0 || g_prefixLength > 20) {
-                std::cerr << "Invalid prefix length. Must be between 1 and 20.\n";
-                return 1;
-            }
-        } else if (!std::strcmp(argv[i], "-R")) {
-            randomMode = true; // Enable random mode
-        } else if (!std::strcmp(argv[i], "-S")) {
-            randomMode = false; // Enable sequential mode
+        } else if (arg == "-S") {
+            sequentialMode = true;
+        } else if (arg == "-o" && i + 1 < argc) {
+            outputFile = argv[++i];
+        } else if (arg == "--help") {
+            printUsage(argv[0]);
+            return 0;
         } else {
-            std::cerr << "Unknown parameter: " << argv[i] << "\n";
+            std::cerr << "Unknown or incomplete argument: " << arg << "\n";
             printUsage(argv[0]);
             return 1;
-		}	
+        }
     }
 
-    if (!hash160Provided || (!rangeProvided && !puzzleProvided)) {
-        std::cerr << "Both -h and (-p or -r) are required!\n";
+    std::array<uint8_t, 20> targetHash160;
+    if (!parseHash160(targetHashStr, targetHash160)) {
+        std::cerr << "Error: Invalid or missing target -h <hash160> (expected 40 hex characters).\n";
         printUsage(argv[0]);
         return 1;
     }
 
-    if (puzzleProvided) {
-        // Calculate the range based on the puzzle number
-        Int one;
-        one.SetBase10(const_cast<char *>("1"));
-        minKey = one;
-        minKey.ShiftL(puzzle - 1); // Start of range: 2^(puzzle-1)
-        maxKey = one;
-        maxKey.ShiftL(puzzle);     // End of range: 2^puzzle
-        maxKey.Sub(&one);          // End of range: 2^puzzle - 1
+    Int minKey, maxKey;
+    minKey.SetInt32(0);
+    maxKey.SetInt32(0);
 
-        // Convert minKey and maxKey to hex strings for rangeStartHex and rangeEndHex
-        rangeStartHex = intToHex(minKey);
-        rangeEndHex = intToHex(maxKey);
-    } else if (rangeProvided) {
-        // Calculate puzzle number based on the range
-        Int rangeStart = hexToInt(rangeStartHex);
-        Int rangeEnd = hexToInt(rangeEndHex);
-        Int rangeSize;
-        rangeSize.Sub(&rangeEnd, &rangeStart);
-        rangeSize.AddOne();
-
-        // Calculate the number of bits required to represent the range size
-        int bits = 0;
-        Int temp;
-        temp.Set(&rangeSize);
-        while (!temp.IsZero()) {
-            temp.ShiftR(1);
-            bits++;
+    if (puzzleBits > 0) {
+        if (puzzleBits < 1 || puzzleBits > 256) {
+            std::cerr << "Error: Puzzle bits (-p) must be between 1 and 256.\n";
+            return 1;
         }
-        puzzle = bits;
-    }
+        minKey.SetInt32(1);
+        minKey.ShiftL(puzzleBits - 1);
 
-    // Convert range to big numbers
-    auto rangeStart = hexToBigNum(rangeStartHex);
-    auto rangeEnd = hexToBigNum(rangeEndHex);
-
-    // Validate range
-    bool validRange = false;
-    if (rangeStart.size() < rangeEnd.size()) {
-        validRange = true;
-    } else if (rangeStart.size() > rangeEnd.size()) {
-        validRange = false;
+        if (puzzleBits == 256) {
+            maxKey.SetBase16(const_cast<char*>("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364140"));
+        } else {
+            maxKey.SetInt32(1);
+            maxKey.ShiftL(puzzleBits);
+            maxKey = bigNumSubU64(maxKey, 1);
+        }
+    } else if (!rangeStr.empty()) {
+        size_t colonPos = rangeStr.find(':');
+        if (colonPos == std::string::npos) {
+            std::cerr << "Error: Range (-r) must be formatted as startHex:endHex.\n";
+            return 1;
+        }
+        std::string startHex = rangeStr.substr(0, colonPos);
+        std::string endHex = rangeStr.substr(colonPos + 1);
+        if (!parseHexToInt(startHex, minKey) || !parseHexToInt(endHex, maxKey)) {
+            std::cerr << "Error: Invalid hex bounds in -r argument.\n";
+            return 1;
+        }
+        if (minKey.IsGreater(&maxKey) || minKey.IsZero()) {
+            std::cerr << "Error: Range requires 1 <= start <= end.\n";
+            return 1;
+        }
     } else {
-        validRange = true;
-        for (int i = (int)rangeStart.size() - 1; i >= 0; --i) {
-            if (rangeStart[i] < rangeEnd[i]) {
-                break;
-            } else if (rangeStart[i] > rangeEnd[i]) {
-                validRange = false;
-                break;
-            }
-        }
-    }
-    if (!validRange) {
-        std::cerr << "Range start must be less than range end.\n";
+        std::cerr << "Error: Must specify either -p <bits> or -r <startHex:endHex>.\n";
+        printUsage(argv[0]);
         return 1;
     }
 
-    auto rangeSize = bigNumSubtract(rangeEnd, rangeStart);
-    rangeSize = bigNumAdd(rangeSize, singleElementVector(1ULL));
+    Int rangeSize = bigNumSub(maxKey, minKey);
+    rangeSize = bigNumAddU64(rangeSize, 1);
 
-    const std::string rangeSizeHex = bigNumToHex(rangeSize);
-
-    const long double totalRangeLD = hexStrToLongDouble(rangeSizeHex);
-    
-    g_threadPrivateKeys.resize(numCPUs, "0");
-
-    auto [chunkSize, remainder] = bigNumDivide(rangeSize, (uint64_t)numCPUs);
-    g_threadRanges.resize(numCPUs);
-
-    std::vector<uint64_t> currentStart = rangeStart;
-    for (int t = 0; t < numCPUs; t++) {
-        auto currentEnd = bigNumAdd(currentStart, chunkSize);
-        if (t < (int)remainder) {
-            currentEnd = bigNumAdd(currentEnd, singleElementVector(1ULL));
+    int numCPUs = requestedThreads;
+    if (rangeSize.bits64[3] == 0 && rangeSize.bits64[2] == 0 && rangeSize.bits64[1] == 0) {
+        if (rangeSize.bits64[0] < static_cast<uint64_t>(numCPUs)) {
+            numCPUs = static_cast<int>((std::max)(static_cast<uint64_t>(1), rangeSize.bits64[0]));
         }
-        currentEnd = bigNumSubtract(currentEnd, singleElementVector(1ULL));
-
-        g_threadRanges[t].startHex = bigNumToHex(currentStart);
-        g_threadRanges[t].endHex = bigNumToHex(currentEnd);
-
-        currentStart = bigNumAdd(currentEnd, singleElementVector(1ULL));
     }
-    const std::string displayRange = g_threadRanges.front().startHex + ":" + g_threadRanges.back().endHex;
-
-    unsigned long long globalComparedCount = 0ULL;
-    double globalElapsedTime = 0.0;
-    double mkeysPerSec = 0.0;
-
-    const auto tStart = std::chrono::high_resolution_clock::now();
-    auto lastStatusTime = tStart;
-    auto lastSaveTime = tStart;
-
-    bool matchFound = false;
-    std::string foundPrivateKeyHex;
-    std::string foundPublicKeyHex; // Declare foundPublicKeyHex
-
-    Int one;
-    one.SetBase10(const_cast<char *>("1"));
-    Int minKey = one;
-    minKey.ShiftL(puzzle - 1); // Start of range: 2^(puzzle-1)
-    Int maxKey = one;
-    maxKey.ShiftL(puzzle); // End of range: 2^puzzle - 1
-    maxKey.Sub(&one);
-    Int range = maxKey;
-    range.Sub(&minKey);
 
     Secp256K1 secp;
     secp.Init();
 
-    // PARRALEL COMPUTING BLOCK
-#pragma omp parallel num_threads(numCPUs) \
-    shared(globalComparedCount, globalElapsedTime, mkeysPerSec, matchFound, \
-           foundPrivateKeyHex, foundPublicKeyHex, lastStatusTime, lastSaveTime, g_progressSaveCount, \
-           g_threadPrivateKeys)
-    {
-        const int threadId = omp_get_thread_num();
-
-        // Initialize Xoshiro256plus PRNG for this thread
-        Xoshiro256plus rng(std::chrono::steady_clock::now().time_since_epoch().count() + threadId);
-
-        Int privateKey = hexToInt(g_threadRanges[threadId].startHex);
-        const Int threadRangeEnd = hexToInt(g_threadRanges[threadId].endHex);
-
-#pragma omp critical
-        {
-            g_threadPrivateKeys[threadId] = padHexTo64(intToHex(privateKey));
-        }
-
-        // Precomputing +i*G and -i*G for i=0..255
-        std::vector<Point> plusPoints(POINTS_BATCH_SIZE);
-        std::vector<Point> minusPoints(POINTS_BATCH_SIZE);
-        for (int i = 0; i < POINTS_BATCH_SIZE; i++) {
-            Int tmp;
-            tmp.SetInt32(i);
-            Point p = secp.ComputePublicKey(&tmp);
-            plusPoints[i] = p;
-            p.y.ModNeg();
-            minusPoints[i] = p;
-        }
-
-        // Arrays for batch-adding
-        std::vector<Int> deltaX(POINTS_BATCH_SIZE);
-        IntGroup modGroup(POINTS_BATCH_SIZE);
-
-        // Save 512 publickeys
-        const int fullBatchSize = 2 * POINTS_BATCH_SIZE;
-        std::vector<Point> pointBatch(fullBatchSize);
-
-        // Buffers for hashing
-        uint8_t localPubKeys[fullBatchSize][33];
-        uint8_t localHashResults[HASH_BATCH_SIZE][20];
-        int localBatchCount = 0;
-        int pointIndices[HASH_BATCH_SIZE];
-
-        // Local count
-        unsigned long long localComparedCount = 0ULL;
-
-        // Download the target (hash160) в __m128i for fast compare
-        __m128i target16 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(targetHash160.data()));
-
-        // Main loop for generating random private keys
-        while (!matchFound) {
-            Int currentBatchKey;
-            if (randomMode) {
-                // Generate a random private key within the thread's range using Xoshiro256plus
-                currentBatchKey = generateRandomPrivateKey(minKey, range, rng);
-            } else {
-                // Sequential mode
-                if (intGreater(privateKey, threadRangeEnd)) {
-                    break;
-                }
-                currentBatchKey.Set(&privateKey);
-            }
-
-            Point startPoint = secp.ComputePublicKey(&currentBatchKey);
-
-#pragma omp critical
-            {
-                g_threadPrivateKeys[threadId] = padHexTo64(intToHex(privateKey));
-            }
-
-            // Divide the batch of 512 keys into 2 blocks of 256 keys, count +256 and -256 from the center G-point of the batch
-            // First pointBatch[0..255] +
-            for (int i = 0; i < POINTS_BATCH_SIZE; i++) {
-                deltaX[i].ModSub(&plusPoints[i].x, &startPoint.x);
-            }
-            modGroup.Set(deltaX.data());
-            modGroup.ModInv();
-            for (int i = 0; i < POINTS_BATCH_SIZE; i++) {
-                Point tempPoint = startPoint;
-                Int deltaY;
-                deltaY.ModSub(&plusPoints[i].y, &startPoint.y);
-                Int slope;
-                slope.ModMulK1(&deltaY, &deltaX[i]);
-                Int slopeSq;
-                slopeSq.ModSquareK1(&slope);
-
-                Int tmpX;
-                tmpX.Set(&startPoint.x);
-                tmpX.ModNeg();
-                tmpX.ModAdd(&slopeSq);
-                tmpX.ModSub(&plusPoints[i].x);
-                tempPoint.x.Set(&tmpX);
-
-                Int diffX;
-                diffX.Set(&startPoint.x);
-                diffX.ModSub(&tempPoint.x);
-                diffX.ModMulK1(&slope);
-                tempPoint.y.ModNeg();
-                tempPoint.y.ModAdd(&diffX);
-
-                pointBatch[i] = tempPoint;
-            }
-
-            // Second pointBatch[256..511] -
-            for (int i = 0; i < POINTS_BATCH_SIZE; i++) {
-                Point tempPoint = startPoint;
-                Int deltaY;
-                deltaY.ModSub(&minusPoints[i].y, &startPoint.y);
-                Int slope;
-                slope.ModMulK1(&deltaY, &deltaX[i]);
-                Int slopeSq;
-                slopeSq.ModSquareK1(&slope);
-
-                Int tmpX;
-                tmpX.Set(&startPoint.x);
-                tmpX.ModNeg();
-                tmpX.ModAdd(&slopeSq);
-                tmpX.ModSub(&minusPoints[i].x);
-                tempPoint.x.Set(&tmpX);
-
-                Int diffX;
-                diffX.Set(&startPoint.x);
-                diffX.ModSub(&tempPoint.x);
-                diffX.ModMulK1(&slope);
-                tempPoint.y.ModNeg();
-                tempPoint.y.ModAdd(&diffX);
-
-                pointBatch[POINTS_BATCH_SIZE + i] = tempPoint;
-            }
-
-            // Construct local buffer
-            for (int i = 0; i < fullBatchSize; i++) {
-                pointToCompressedBin(pointBatch[i], localPubKeys[localBatchCount]);
-                pointIndices[localBatchCount] = i;
-                localBatchCount++;
-
-                // 8 keys are ready - time to use avx2
-                if (localBatchCount == HASH_BATCH_SIZE) {
-                    computeHash160BatchBinSingle(localBatchCount, localPubKeys, localHashResults);
-                    // Results check
-                    for (int j = 0; j < HASH_BATCH_SIZE; j++) {
-                        __m128i cand16 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(localHashResults[j]));
-                        __m128i cmp = _mm_cmpeq_epi8(cand16, target16);
-                        uint16_t bitmask = (0xFFFF >> (16 - 4 * g_prefixLength)) << (16 - 4 * g_prefixLength);
-
-                        // Check for full match
-                        if ((_mm_movemask_epi8(cmp) & bitmask) == bitmask) {
-                            if (!matchFound && std::memcmp(localHashResults[j], targetHash160.data(), 20) == 0) {
-#pragma omp critical
-                                {
-                                    if (!matchFound) {
-                                        matchFound = true;
-                                        auto tEndTime = std::chrono::high_resolution_clock::now();
-                                        globalElapsedTime = std::chrono::duration<double>(tEndTime - tStart).count();
-                                        mkeysPerSec = (double)(globalComparedCount + localComparedCount) / globalElapsedTime / 1e6;
-
-                                        // Recovering private key
-                                        Int matchingPrivateKey;
-                                        matchingPrivateKey.Set(&currentBatchKey);
-                                        int idx = pointIndices[j];
-                                        if (idx < 256) {
-                                            Int offset;
-                                            offset.SetInt32(idx);
-                                            matchingPrivateKey.Add(&offset);
-                                        } else {
-                                            Int offset;
-                                            offset.SetInt32(idx - 256);
-                                            matchingPrivateKey.Sub(&offset);
-                                        }
-                                        foundPrivateKeyHex = padHexTo64(intToHex(matchingPrivateKey));
-                                        Point matchedPoint = pointBatch[idx];
-                                        foundPublicKeyHex = pointToCompressedHex(matchedPoint); // Assign foundPublicKeyHex
-                                        // Save full match to KEYFOUND.txt
-                                        std::ofstream keyFoundFile("KEYFOUND.txt", std::ios::app);
-                                        if (keyFoundFile) {
-                                        keyFoundFile << "==================  FULL MATCH FOUND! ==================\n";
-                                        keyFoundFile << "Private Key   : " << foundPrivateKeyHex << "\n";
-                                        keyFoundFile << "Public Key    : " << foundPublicKeyHex << "\n";
-                                        keyFoundFile << "Total Checked : " << globalComparedCount << "\n";
-                                        keyFoundFile << "Elapsed Time  : " << formatElapsedTime(globalElapsedTime) << "\n";
-                                        keyFoundFile << "Speed         : " << mkeysPerSec << " Mkeys/s\n";
-                                        } else {
-                                        std::cerr << "Cannot open KEYFOUND.txt for writing\n";
-                                       }
-                                    }
-                                }
-#pragma omp cancel parallel
-                            }
-                            localComparedCount++;
-                        }
-
-                        // Check for partial match (independent of full match)
-                        bool bytesMatch = true;
-                        for (int b = 0; b < g_prefixLength; b++) {
-                            if (localHashResults[j][b] != targetHash160.data()[b]) {
-                                bytesMatch = false;
-                                break;
-                            }
-                        }
-                        if (bytesMatch) {
-                            // Recovering private key for partial match
-                            Int matchingPrivateKey;
-                            matchingPrivateKey.Set(&currentBatchKey);
-                            int idx = pointIndices[j];
-                            if (idx < 256) {
-                                Int offset;
-                                offset.SetInt32(idx);
-                                matchingPrivateKey.Add(&offset);
-                            } else {
-                                Int offset;
-                                offset.SetInt32(idx - 256);
-                                matchingPrivateKey.Sub(&offset);
-                            }
-                            foundPrivateKeyHex = padHexTo64(intToHex(matchingPrivateKey));
-                            Point matchedPoint = pointBatch[idx];
-                            foundPublicKeyHex = pointToCompressedHex(matchedPoint); // Assign foundPublicKeyHex
-
-                            // Generate partial match information
-                            std::string partialMatchInfo = generatePartialMatchInfo(foundPrivateKeyHex, foundPublicKeyHex,
-                                                                                   localHashResults[j], targetHash160.data(), g_prefixLength);
-
-                            // Print status block and partial match information
-printStatsBlock(maxt, numCPUs, targetHash160Hex, displayRange,
-                mkeysPerSec, globalComparedCount,
-                globalElapsedTime, puzzle, randomMode, partialMatchInfo);
-                        }
-                        localComparedCount++;
-                    }
-                    localBatchCount = 0;
-                }
-            }
-
-            if (!randomMode) {
-                // Increment private key for sequential mode
-                Int step;
-                step.SetInt32(fullBatchSize - 2); // 510
-                privateKey.Add(&step);
-            }
-
-            // Time to show status
-            auto now = std::chrono::high_resolution_clock::now();
-            double secondsSinceStatus = std::chrono::duration<double>(now - lastStatusTime).count();
-            if (secondsSinceStatus >= statusIntervalSec) {
-#pragma omp critical
-                {
-                    globalComparedCount += localComparedCount;
-                    localComparedCount = 0ULL;
-                    globalElapsedTime = std::chrono::duration<double>(now - tStart).count();
-                    mkeysPerSec = (double)globalComparedCount / globalElapsedTime / 1e6;
-
-                    // Print status block without partial match information
-                    printStatsBlock(maxt, numCPUs, targetHash160Hex, displayRange,
-                                   mkeysPerSec, globalComparedCount,
-                                   globalElapsedTime, puzzle, randomMode);
-                    lastStatusTime = now;
-                }
-            }
-
-            if (matchFound) {
-                break;
-            }
-        } // while(true)
-
-        // Adding local count
-#pragma omp atomic
-        globalComparedCount += localComparedCount;
-    } // end of parallel section
-
-    // Main results
-    auto tEnd = std::chrono::high_resolution_clock::now();
-    globalElapsedTime = std::chrono::duration<double>(tEnd - tStart).count();
-
-    if (!matchFound) {
-        mkeysPerSec = (double)globalComparedCount / globalElapsedTime / 1e6;
-        std::cout << "\nNo match found.\n";
-        std::cout << "Total Checked : " << globalComparedCount << "\n";
-        std::cout << "Elapsed Time  : " << formatElapsedTime(globalElapsedTime) << "\n";
-        std::cout << "Speed         : " << mkeysPerSec << " Mkeys/s\n";
-        return 0;
+    std::vector<Point> G_steps(POINTS_BATCH_SIZE);
+    std::vector<Point> G_neg_steps(POINTS_BATCH_SIZE);
+    G_steps[0] = secp.G;
+    G_neg_steps[0] = negateSecpPoint(secp.G);
+    for (int i = 1; i < POINTS_BATCH_SIZE; ++i) {
+        G_steps[i] = secp.AddDirect(G_steps[i - 1], secp.G);
+        G_neg_steps[i] = negateSecpPoint(G_steps[i]);
     }
 
-    // If the key was found
-    std::cout << "==================  FULL MATCH FOUND! ==================\n";
-    std::cout << "Private Key   : " << foundPrivateKeyHex << "\n";
-    std::cout << "Total Checked : " << globalComparedCount << "\n";
-    std::cout << "Elapsed Time  : " << formatElapsedTime(globalElapsedTime) << "\n";
-    std::cout << "Speed         : " << mkeysPerSec << " Mkeys/s\n";
+    Int chunkSize;
+    uint64_t remainder = 0;
+    bigNumDivide(rangeSize, static_cast<uint64_t>(numCPUs), chunkSize, remainder);
+
+    std::vector<ThreadRange> threadRanges(numCPUs);
+    Int cursor(const_cast<Int*>(&minKey));
+    for (int t = 0; t < numCPUs; ++t) {
+        threadRanges[t].start.Set(&cursor);
+        Int thisChunk(const_cast<Int*>(&chunkSize));
+        if (static_cast<uint64_t>(t) < remainder) {
+            thisChunk = bigNumAddU64(thisChunk, 1);
+        }
+        Int endVal = bigNumAdd(cursor, thisChunk);
+        endVal = bigNumSubU64(endVal, 1);
+        threadRanges[t].end.Set(&endVal);
+        cursor = bigNumAddU64(endVal, 1);
+    }
+
+    std::cout << "================= Cyclone Search =================\n"
+              << "Target Hash160 : " << targetHashStr << "\n"
+              << "Range Start    : " << intToHexPadded(minKey) << "\n"
+              << "Range End      : " << intToHexPadded(maxKey) << "\n"
+              << "Threads        : " << numCPUs << " (Hardware Max: " << maxHwThreads << ")\n"
+              << "Mode           : " << (sequentialMode ? "Sequential (-S)" : "Random") << "\n"
+              << "==================================================\n";
+
+    auto startTime = std::chrono::steady_clock::now();
+    Int foundPrivKey;
+    foundPrivKey.SetInt32(0);
+
+    constexpr uint64_t uniqueBatchSize = static_cast<uint64_t>(2 * POINTS_BATCH_SIZE - 1);
+
+    #pragma omp parallel num_threads(numCPUs)
+    {
+        int tid = omp_get_thread_num();
+        Int threadRangeStart(const_cast<Int*>(&threadRanges[tid].start));
+        Int threadRangeEnd(const_cast<Int*>(&threadRanges[tid].end));
+
+        std::random_device rd;
+        std::seed_seq seed{rd(), rd(), static_cast<unsigned int>(tid),
+                           static_cast<unsigned int>(std::chrono::high_resolution_clock::now().time_since_epoch().count())};
+        std::mt19937_64 rng(seed);
+
+        IntGroup modGroup(2 * POINTS_BATCH_SIZE);
+        std::vector<Int> deltaX(2 * POINTS_BATCH_SIZE);
+        std::vector<Int> pointBatchX(2 * POINTS_BATCH_SIZE);
+        std::vector<Int> pointBatchY(2 * POINTS_BATCH_SIZE);
+        std::vector<Int> keyBatchInt(2 * POINTS_BATCH_SIZE);
+
+        alignas(32) uint8_t pubHashBatch[HASH_BATCH_SIZE][33];
+        Int privHashBatch[HASH_BATCH_SIZE];
+        int hashBatchCount = 0;
+
+        uint64_t localComparedCount = 0;
+        Int currentBatchStart(const_cast<Int*>(&threadRangeStart));
+
+        while (!g_found.load(std::memory_order_relaxed)) {
+            Int centerKey;
+            if (sequentialMode) {
+                if (currentBatchStart.IsGreater(&threadRangeEnd)) {
+                    break;
+                }
+                centerKey = bigNumAddU64(currentBatchStart, POINTS_BATCH_SIZE - 1);
+                if (centerKey.IsGreater(&threadRangeEnd)) {
+                    centerKey.Set(&threadRangeEnd);
+                }
+            } else {
+                centerKey = generateRandomPrivateKey(threadRangeStart, threadRangeEnd, rng);
+            }
+
+            Point centerPoint = secp.ComputePublicKey(&centerKey);
+
+            int validCount = 0;
+
+            if (!centerKey.IsLower(&threadRangeStart) && !centerKey.IsGreater(&threadRangeEnd)) {
+                pointBatchX[validCount].Set(&centerPoint.x);
+                pointBatchY[validCount].Set(&centerPoint.y);
+                keyBatchInt[validCount].Set(&centerKey);
+                ++validCount;
+            }
+
+            for (int i = 1; i < POINTS_BATCH_SIZE; ++i) {
+                Int plusKey = bigNumAddU64(centerKey, static_cast<uint64_t>(i));
+                if (!plusKey.IsLower(&threadRangeStart) && !plusKey.IsGreater(&threadRangeEnd)) {
+                    deltaX[validCount].ModSub(&G_steps[i - 1].x, &centerPoint.x);
+                    keyBatchInt[validCount].Set(&plusKey);
+                    ++validCount;
+                }
+
+                Int minusKey = bigNumSubU64(centerKey, static_cast<uint64_t>(i));
+                if (!minusKey.IsLower(&threadRangeStart) && !minusKey.IsGreater(&threadRangeEnd)) {
+                    deltaX[validCount].ModSub(&G_neg_steps[i - 1].x, &centerPoint.x);
+                    keyBatchInt[validCount].Set(&minusKey);
+                    ++validCount;
+                }
+            }
+
+            if (validCount > 1) {
+                int startIdx = (!centerKey.IsLower(&threadRangeStart) && !centerKey.IsGreater(&threadRangeEnd)) ? 1 : 0;
+                int invCount = validCount - startIdx;
+                if (invCount > 0) {
+                    IntGroup stepGroup(invCount);
+                    stepGroup.Set(deltaX.data() + startIdx);
+                    stepGroup.ModInv();
+                }
+            }
+
+            int idx = 0;
+            if (!centerKey.IsLower(&threadRangeStart) && !centerKey.IsGreater(&threadRangeEnd)) {
+                ++idx;
+            }
+
+            for (int i = 1; i < POINTS_BATCH_SIZE; ++i) {
+                Int plusKey = bigNumAddU64(centerKey, static_cast<uint64_t>(i));
+                if (!plusKey.IsLower(&threadRangeStart) && !plusKey.IsGreater(&threadRangeEnd)) {
+                    Int dy, slope, rx, ry;
+                    dy.ModSub(&G_steps[i - 1].y, &centerPoint.y);
+                    slope.ModMulK1(&dy, &deltaX[idx]);
+                    rx.ModSquareK1(&slope);
+                    rx.ModSub(&centerPoint.x);
+                    rx.ModSub(&G_steps[i - 1].x);
+
+                    ry.ModSub(&centerPoint.x, &rx);
+                    ry.ModMulK1(&slope);
+                    ry.ModSub(&centerPoint.y);
+
+                    pointBatchX[idx].Set(&rx);
+                    pointBatchY[idx].Set(&ry);
+                    ++idx;
+                }
+
+                Int minusKey = bigNumSubU64(centerKey, static_cast<uint64_t>(i));
+                if (!minusKey.IsLower(&threadRangeStart) && !minusKey.IsGreater(&threadRangeEnd)) {
+                    Int dy, slope, rx, ry;
+                    dy.ModSub(&G_neg_steps[i - 1].y, &centerPoint.y);
+                    slope.ModMulK1(&dy, &deltaX[idx]);
+                    rx.ModSquareK1(&slope);
+                    rx.ModSub(&centerPoint.x);
+                    rx.ModSub(&G_neg_steps[i - 1].x);
+
+                    ry.ModSub(&centerPoint.x, &rx);
+                    ry.ModMulK1(&slope);
+                    ry.ModSub(&centerPoint.y);
+
+                    pointBatchX[idx].Set(&rx);
+                    pointBatchY[idx].Set(&ry);
+                    ++idx;
+                }
+            }
+
+            for (int k = 0; k < validCount; ++k) {
+                Point pt;
+                pt.x.Set(&pointBatchX[k]);
+                pt.y.Set(&pointBatchY[k]);
+                computeCompressedPubKeyBytes(pt, pubHashBatch[hashBatchCount]);
+                privHashBatch[hashBatchCount].Set(&keyBatchInt[k]);
+                ++hashBatchCount;
+                ++localComparedCount;
+
+                if (hashBatchCount == HASH_BATCH_SIZE) {
+                    flushHashBatch(pubHashBatch, privHashBatch, HASH_BATCH_SIZE, targetHash160, foundPrivKey);
+                    hashBatchCount = 0;
+                    if (g_found.load(std::memory_order_relaxed)) break;
+                }
+            }
+
+            if (localComparedCount >= 65536) {
+                g_totalCompared.fetch_add(localComparedCount, std::memory_order_relaxed);
+                localComparedCount = 0;
+            }
+
+            if (sequentialMode) {
+                currentBatchStart = bigNumAddU64(currentBatchStart, uniqueBatchSize);
+            }
+        }
+
+        if (hashBatchCount > 0 && !g_found.load(std::memory_order_relaxed)) {
+            flushHashBatch(pubHashBatch, privHashBatch, hashBatchCount, targetHash160, foundPrivKey);
+            hashBatchCount = 0;
+        }
+
+        if (localComparedCount > 0) {
+            g_totalCompared.fetch_add(localComparedCount, std::memory_order_relaxed);
+        }
+    }
+
+    auto endTime = std::chrono::steady_clock::now();
+    double elapsedSec = std::chrono::duration<double>(endTime - startTime).count();
+    uint64_t totalChecked = g_totalCompared.load();
+    double mkeysPerSec = (elapsedSec > 0.0) ? (static_cast<double>(totalChecked) / 1e6 / elapsedSec) : 0.0;
+
+    std::cout << "\n==================== Summary =====================\n"
+              << "Total Checked  : " << totalChecked << "\n"
+              << "Elapsed Time   : " << std::fixed << std::setprecision(3) << elapsedSec << " s\n"
+              << "Speed          : " << std::fixed << std::setprecision(2) << mkeysPerSec << " Mkeys/s\n";
+
+    if (g_found.load()) {
+        std::string privHex = intToHexPadded(foundPrivKey);
+        std::cout << "STATUS         : KEY FOUND!\n"
+                  << "Private Key    : " << privHex << "\n";
+
+        std::ofstream out(outputFile, std::ios::app);
+        if (out.is_open()) {
+            out << "Hash160: " << targetHashStr << " | Private Key: " << privHex << "\n";
+            out.close();
+        }
+    } else {
+        std::cout << "STATUS         : Search completed (key not found in range).\n";
+    }
+    std::cout << "==================================================\n";
+
     return 0;
 }

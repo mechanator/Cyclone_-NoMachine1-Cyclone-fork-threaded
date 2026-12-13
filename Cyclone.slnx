@@ -1,0 +1,9 @@
+<Solution>
+  <Configurations>
+    <BuildType Name="Debug" />
+    <BuildType Name="Release" />
+    <BuildType Name="Release_VS2026" />
+    <Platform Name="x64" />
+  </Configurations>
+  <Project Path="Cyclone.vcxproj" Id="8a4d2f90-7c1e-4b6a-9e32-5f1a0c8d4b7e" />
+</Solution>
