@@ -110,3 +110,7 @@ If you are compiling for an older Intel or AMD CPU that lacks AVX2, BMI2, or ADX
 At the end it made a program that still skipped keys. It took a different AI code engine to fix this.
 Thanks to ANON-DEV for pointing me in the right direction and un-screwing the loops and bucket skipping rotation problem.
 
+The real fix came from using:
+Antigravity+(Frontier  Model from google) Carbon:
+
+
