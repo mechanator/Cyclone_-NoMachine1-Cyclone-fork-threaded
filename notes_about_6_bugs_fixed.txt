@@ -106,4 +106,7 @@ One Hardware-Specific Detail to Keep in Mind (-t Thread Count)
 • Core vs. Thread Scaling: On Intel Core CPUs with hybrid architectures (P-cores + E-cores) or AMD Ryzen/Xeon CPUs with SMT/Hyper-Threading, omp_get_num_procs() reports total logical threads.
 • Tuning Throughput: Because Cyclone runs tight AVX2 integer/hash loops that saturate execution ports, you can use the new -t flag to benchmark physical core count versus full logical thread count on your specific AMD or non-Xeon Intel machine to find peak Mkeys/s—with zero risk of skipping keys at any thread setting.
 If you are compiling for an older Intel or AMD CPU that lacks AVX2, BMI2, or ADX (such as pre-Haswell Intel or pre-Excavator AMD chips), let me know the CPU model and I can adjust the Makefile compiler flags (-march / -mno-adx / -mno-bmi2) so it compiles without illegal instruction crashes.
+------------------------------------
+At the end it made a program that still skipped keys. It took a different AI code engine to fix this.
+Thanks to ANON-DEV for pointing me in the right direction and un-screwing the loops and bucket skipping rotation problem.
 
