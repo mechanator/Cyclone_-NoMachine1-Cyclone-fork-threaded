@@ -19,7 +19,6 @@
 
 #ifndef BIGINTH
 #define BIGINTH
-#include "Random.h"
 #include <string>
 #include <inttypes.h>
 #include <immintrin.h>
@@ -91,7 +90,6 @@ public:
   bool IsNegative();
   bool IsEven();
   bool IsOdd();
-  bool IsProbablePrime();
 
 
   double ToDouble();
@@ -157,8 +155,6 @@ public:
   void SetByte(int n,unsigned char byte);
   void SetDWord(int n, uint32_t b);
   void SetQWord(int n,uint64_t b);
-  void Rand(int nbit);
-  void Rand(Int *randMax);
   void Set32Bytes(unsigned char *bytes);
   void MaskByte(int n);
 
@@ -176,9 +172,6 @@ public:
   std::string GetBlockStr();
   std::string GetC64Str(int nbDigit);
 
-  // Check functions
-  static void Check();
-  static bool CheckInv(Int *a);
   static Int P;
 
 
@@ -247,15 +240,13 @@ static uint64_t inline my_rdtsc() {
   return (uint64_t)h << 32 | (uint64_t)l;
 }
 
-#define __shiftright128(a,b,n) ((a)>>(n))|((b)<<(64-(n)))
-#define __shiftleft128(a,b,n) ((b)<<(n))|((a)>>(64-(n)))
+#define __shiftright128(a,b,n) (((n) == 0) ? (a) : (((a)>>(n))|((b)<<(64-(n)))))
+#define __shiftleft128(a,b,n)  (((n) == 0) ? (b) : (((b)<<(n))|((a)>>(64-(n)))))
 
-
-#define _subborrow_u64(a,b,c,d) __builtin_ia32_sbb_u64(a,b,c,(long long unsigned int*)d);
-#define _addcarry_u64(a,b,c,d) __builtin_ia32_addcarryx_u64(a,b,c,(long long unsigned int*)d);
+#define _subborrow_u64(a,b,c,d) __builtin_ia32_sbb_u64((a),(b),(c),(long long unsigned int*)(d))
+#define _addcarry_u64(a,b,c,d)  __builtin_ia32_addcarryx_u64((a),(b),(c),(long long unsigned int*)(d))
 #define _byteswap_uint64 __builtin_bswap64
 #define LZC(x) __builtin_clzll(x)
-static uint64_t inline my_rdtsc() { return __rdtsc(); }
 #define TZC(x) __builtin_ctzll(x)
 
 #else

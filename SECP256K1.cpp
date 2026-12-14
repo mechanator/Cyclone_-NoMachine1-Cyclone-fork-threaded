@@ -102,6 +102,14 @@ Point Secp256K1::Add2(Point &p1, Point &p2) {
   v1.ModMulK1(&p2.x, &p1.z);
   u.ModSub(&u1, &p1.y);
   v.ModSub(&v1, &p1.x);
+  if (v.IsZero()) {
+    if (u.IsZero()) {
+      return Double(p1);
+    }
+    Point inf;
+    inf.Clear();
+    return inf;
+  }
   us2.ModSquareK1(&u);
   vs2.ModSquareK1(&v);
   vs3.ModMulK1(&vs2, &v);
@@ -321,6 +329,9 @@ Point Secp256K1::ComputePublicKey(Int *privKey) {
     b = privKey->GetByte(i);
     if(b)
       break;
+  }
+  if (i == 32) {
+    return Q;
   }
   Q = GTable[256 * i + (b-1)];
   i++;
