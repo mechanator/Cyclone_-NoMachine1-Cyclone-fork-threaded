@@ -1,6 +1,6 @@
 # Building Cyclone
 
-## Windows (Visual Studio C++ x64)
+## Windows (Visual Studio C++ x64) supports v145 toolset.
 
 1. Install **Microsoft Visual Studio** (2022 or 2026) with the **Desktop development with C++** workload.
 2. From PowerShell or Command Prompt in the repository root, run:
